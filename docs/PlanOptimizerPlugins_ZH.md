@@ -2,11 +2,11 @@
 
 ## 概述
 
-参照 Data-Juicer 的[算子插件机制](OperatorPlugins_ZH.md)，Data-Juicer 通过标准 Python [entry points](https://packaging.python.org/en/latest/specifications/entry-points/)（`data_juicer.plan_optimizers`）及可选本地路径 `plan_optimizer_paths` 支持可插拔的**执行计划优化器（Plan Optimizer）**。
+Data-Juicer 通过 `data_juicer.plan_optimizers` 入口点组发现已安装的优化器。本地开发时，可以用 `plan_optimizer_paths` 加载 Python 文件或包。加载方式与[算子插件](OperatorPlugins_ZH.md)类似。
 
-`PlanOptimizer` 在执行前对已实例化的算子列表进行改写（`List[OP] -> List[OP]`），使外部包无需维护 Data-Juicer Fork 即可接入自定义计划级优化，例如算子重排、自定义融合包装，以及调整单算子执行属性（如 `num_proc`、`num_cpus`、`batch_size`）。
+`PlanOptimizer` 接收已实例化的算子列表，返回实际执行的算子列表。它可以重排或融合算子，也可以调整 `num_proc`、`num_cpus` 和 `batch_size` 等属性。
 
-Data-Juicer 原有的内置计划改写（`op_fusion` 与 `adaptive_batch_size`）已统一封装为内置的 `DefaultPlanOptimizer`（注册名为 `"default"`）；当未配置 `plan_optimizer` 时默认执行 `DefaultPlanOptimizer`。在 Ray 模式下，自动并行度计算（`auto_op_parallelism` / `calculate_ray_np`）会在计划优化完成后针对**最终算子列表**统一执行一次：保留插件显式指定的 `op.num_proc`，并为其余未确定并行度的算子基于完整最终计划统一分配资源。
+默认情况下，`DefaultPlanOptimizer` 按配置执行算子融合和批大小自适应调整。启用自动并行度后，Ray 根据优化后的计划分配资源，保留算子显式指定的 `num_proc`，并为其余算子计算并行度。
 
 ## 自定义优化器的执行约束
 
@@ -21,9 +21,9 @@ Data-Juicer 原有的内置计划改写（`op_fusion` 与 `adaptive_batch_size`�
 导入 `data_juicer.core.optimizer` 时，`load_plan_optimizer_plugins()` 会自动扫描已安装包在 `data_juicer.plan_optimizers` 组下声明的 entry points 并注册到全局 `PLAN_OPTIMIZERS` 注册表：
 
 - **自动发现**：通过 `pip install` 安装插件包后，在配置中写 `plan_optimizer: <name>` 即可启用。
-- **故障隔离**：单个插件加载失败仅打印 warning 并跳过，不影响主流程。
+- **加载失败**：已安装的入口点加载失败时，Data-Juicer 会记录警告并继续发现其他插件。若 `plan_optimizer_paths` 指定的路径无效，或指定的优化器未注册，任务会报错并停止。
 - **配置透传**：插件自定义参数可通过 `plan_optimizer_config` 字典原样透传，无需改动 Data-Juicer 核心配置 Schema。
-- **Ray Worker 分发**：`plan_optimizer_paths` 会与 `custom_operator_paths` 一同注入 Ray `runtime_env["py_modules"]`，确保插件返回的复合融合算子类在远端 Worker 正常反序列化。
+- **Ray Worker 分发**：Data-Juicer 启动 Ray 时，会将 `plan_optimizer_paths` 和 `custom_operator_paths` 传入 `runtime_env["py_modules"]`。再次初始化无法为已有的 Ray 会话添加新路径。
 
 ## 开发自定义执行计划优化器插件
 

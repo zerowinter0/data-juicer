@@ -3,7 +3,6 @@
 import importlib.util
 import os
 import sys
-from collections.abc import Mapping
 from contextlib import contextmanager
 from importlib.machinery import PathFinder
 from importlib.metadata import entry_points
@@ -11,7 +10,11 @@ from typing import Any, List, Optional, Sequence, Union, cast
 
 from loguru import logger
 
-from data_juicer.core.optimizer.base import PlanOptimizationContext, PlanOptimizer
+from data_juicer.core.optimizer.base import (
+    PlanOptimizationContext,
+    PlanOptimizer,
+    _cfg_get,
+)
 from data_juicer.core.optimizer.default_optimizer import DefaultPlanOptimizer
 from data_juicer.ops.base_op import OP
 from data_juicer.utils.registry import Registry
@@ -22,15 +25,6 @@ PLAN_OPTIMIZER_ENTRY_POINT_GROUP = "data_juicer.plan_optimizers"
 
 PLAN_OPTIMIZERS = Registry("PlanOptimizers")
 PLAN_OPTIMIZERS.register_module("default", module_cls=DefaultPlanOptimizer)
-
-
-def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-    """Safely fetch ``key`` from either a mapping or a Namespace/object."""
-    if cfg is None:
-        return default
-    if isinstance(cfg, Mapping):
-        return cfg.get(key, default)
-    return getattr(cfg, key, default)
 
 
 @contextmanager

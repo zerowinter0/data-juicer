@@ -1,21 +1,16 @@
 """Built-in default plan optimizer unifying Data-Juicer's existing plan optimizations."""
 
-from collections.abc import Mapping
 from typing import Any, List, Optional
 
 from loguru import logger
 
-from data_juicer.core.optimizer.base import PlanOptimizationContext, PlanOptimizer
+from data_juicer.core.optimizer.base import (
+    PlanOptimizationContext,
+    PlanOptimizer,
+    _cfg_get,
+)
 from data_juicer.ops.base_op import OP
 from data_juicer.ops.op_fusion import fuse_operators
-
-
-def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-    if cfg is None:
-        return default
-    if isinstance(cfg, Mapping):
-        return cfg.get(key, default)
-    return getattr(cfg, key, default)
 
 
 class DefaultPlanOptimizer(PlanOptimizer):

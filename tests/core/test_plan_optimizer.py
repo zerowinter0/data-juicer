@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest import mock
 
 import yaml
@@ -215,6 +215,9 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
         self.assertIsInstance(opt_from_dict, _CustomReorderingOptimizer)
         self.assertEqual(opt_from_dict.config, {"num_proc": 5})
 
+        mapping = MappingProxyType({"plan_optimizer": "_test_dict_opt"})
+        self.assertIsInstance(resolve_plan_optimizer(mapping), _CustomReorderingOptimizer)
+
         opt_from_ns = resolve_plan_optimizer(
             SimpleNamespace(plan_optimizer="_test_dict_opt", plan_optimizer_config=_FakeNamespace())
         )
@@ -387,9 +390,7 @@ class DefaultPlanOptimizerBehaviorTest(unittest.TestCase):
         self.assertEqual(out, ops)
 
     def test_composite_optimizer_with_default_and_appended_gpu_op_avoids_resource_error(self):
-        """Regression test: composing DefaultPlanOptimizer with a plugin that appends a
-        second 1-GPU actor on a 2-GPU cluster must not trigger a spurious RayActorResourceError.
-        """
+        """Allocate both GPU actors together after the plugin appends the second actor."""
         from data_juicer.ops.base_op import Mapper
         from data_juicer.utils.process_utils import calculate_ray_np
 
@@ -421,7 +422,6 @@ class DefaultPlanOptimizerBehaviorTest(unittest.TestCase):
             ctx = PlanOptimizationContext(cfg=cfg, executor_type="ray")
             final_ops = optimize_plan(cfg, SimpleNamespace(), [gpu_a], ctx)
 
-            # Neither op has been prematurely locked to fixed concurrency yet
             self.assertEqual(gpu_a.num_proc, -1)
             self.assertEqual(gpu_b.num_proc, -1)
 
@@ -926,12 +926,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
 
     @TEST_TAG("ray")
     def test_e2e_ray_executor_passthrough_optimizer_and_followup_process(self):
-        """Regression test for two review findings:
-        1. A pass-through optimizer plugin leaving num_proc=-1 must still resolve
-           parallelism instead of failing in TaskPoolStrategy(size=-1).
-        2. Calling out.process([new_mapper]) on the RayDataset returned by RayExecutor
-           must resolve parallelism for the new operator normally.
-        """
+        """Resolve Ray parallelism for both the pass-through plan and subsequent process calls."""
         try:
             import ray
         except ImportError:
