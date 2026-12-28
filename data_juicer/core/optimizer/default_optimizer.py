@@ -1,5 +1,6 @@
 """Built-in default plan optimizer unifying Data-Juicer's existing plan optimizations."""
 
+from collections.abc import Mapping
 from typing import Any, List, Optional
 
 from loguru import logger
@@ -9,16 +10,27 @@ from data_juicer.ops.base_op import OP
 from data_juicer.ops.op_fusion import fuse_operators
 
 
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    if isinstance(cfg, Mapping):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
 class DefaultPlanOptimizer(PlanOptimizer):
-    """Default plan optimizer encapsulating Data-Juicer's built-in plan steps.
+    """Default plan optimizer encapsulating Data-Juicer's built-in plan rewrites.
 
     Preserves existing behavior across all executors:
     - Operator fusion (and probe-based reordering in ``default`` executor)
       when ``cfg.op_fusion`` is enabled.
     - Adaptive batch-size tuning in ``default`` executor when
       ``cfg.adaptive_batch_size`` is enabled.
-    - Automatic Ray operator parallelism calculation (``calculate_ray_np``)
-      in ``ray`` executor when ``cfg.auto_op_parallelism`` is enabled.
+
+    Ray automatic operator parallelism (``calculate_ray_np``) intentionally runs
+    after plan optimization on the finalized operator list so composite plugins
+    can compose with ``DefaultPlanOptimizer`` and still get accurate whole-plan
+    resource allocation while preserving any explicit ``op.num_proc`` overrides.
     """
 
     def optimize(
@@ -28,14 +40,14 @@ class DefaultPlanOptimizer(PlanOptimizer):
         context: PlanOptimizationContext,
     ) -> List[OP]:
         cfg = context.cfg
-        ops = list(operators) if operators is not None else []
+        ops = operators if operators is not None else []
         if not ops:
             return ops
 
         # 1. Built-in OP fusion (with probe reordering on the default executor)
-        if getattr(cfg, "op_fusion", False):
+        if _cfg_get(cfg, "op_fusion", False):
             probe_res = None
-            fusion_strategy = getattr(cfg, "fusion_strategy", "probe")
+            fusion_strategy = _cfg_get(cfg, "fusion_strategy", "probe")
             if (
                 context.executor_type == "default"
                 and fusion_strategy == "probe"
@@ -49,14 +61,14 @@ class DefaultPlanOptimizer(PlanOptimizer):
             ops = fuse_operators(
                 ops,
                 probe_res,
-                mapper_fusion=getattr(cfg, "mapper_fusion", True),
-                mapper_fusion_vram_limit=getattr(cfg, "mapper_fusion_vram_limit", 0.9),
+                mapper_fusion=_cfg_get(cfg, "mapper_fusion", True),
+                mapper_fusion_vram_limit=_cfg_get(cfg, "mapper_fusion_vram_limit", 0.9),
             )
 
         # 2. Built-in adaptive batch size (default executor only)
         if (
             context.executor_type == "default"
-            and getattr(cfg, "adaptive_batch_size", False)
+            and _cfg_get(cfg, "adaptive_batch_size", False)
             and context.adapter is not None
             and dataset is not None
         ):
@@ -66,15 +78,5 @@ class DefaultPlanOptimizer(PlanOptimizer):
             for i, op in enumerate(ops):
                 if op.is_batched_op():
                     op.batch_size = bs_per_op[i]
-
-        # 3. Built-in automatic Ray parallelism calculation
-        if (
-            context.executor_type == "ray"
-            and getattr(cfg, "auto_op_parallelism", True)
-            and not context.extra.get("skip_auto_parallelism", False)
-        ):
-            from data_juicer.utils.process_utils import calculate_ray_np
-
-            calculate_ray_np(ops)
 
         return ops

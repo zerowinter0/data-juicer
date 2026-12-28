@@ -6,7 +6,7 @@ Mirroring Data-Juicer's [Operator Plugins](OperatorPlugins.md) mechanism, Data-J
 
 A `PlanOptimizer` transforms an instantiated operator list (`List[OP] -> List[OP]`) prior to execution, enabling external packages to implement custom plan-level optimizations—such as operator reordering, custom operator fusion/wrapping, or per-operator attribute tuning (`num_proc`, `num_cpus`, `batch_size`)—without forking Data-Juicer core.
 
-Data-Juicer's existing built-in plan optimizations (`op_fusion`, `adaptive_batch_size`, and Ray `auto_op_parallelism`) are encapsulated in the built-in `DefaultPlanOptimizer`, registered under `"default"`, preserving 100% backward compatibility when `plan_optimizer` is unset.
+Data-Juicer's existing built-in plan rewrites (`op_fusion` and `adaptive_batch_size`) are encapsulated in the built-in `DefaultPlanOptimizer`, registered under `"default"`, preserving 100% backward compatibility when `plan_optimizer` is unset. In Ray mode, automatic parallelism resolution (`auto_op_parallelism` / `calculate_ray_np`) runs once on the **finalized** operator list after plan optimization, honoring any explicit `op.num_proc` set by plugins while resolving any remaining auto operators across the full final plan.
 
 ## How It Works
 
@@ -78,4 +78,4 @@ plan_optimizer_config:
   batch_size: 128
 ```
 
-> **Note (Ray mode):** When returning custom composite `OP` classes from a local plugin via `plan_optimizer_paths`, pass a **package directory containing `__init__.py`** (rather than a bare `.py` file) so Ray `runtime_env["py_modules"]` distributes the package cleanly to remote workers.
+> **Note (Ray modes):** In both `ray` and `ray_partitioned` executors, specify `plan_optimizer_paths` in the config/CLI before Ray starts so it is attached to the initial `runtime_env["py_modules"]`. When returning custom composite `OP` classes from a local plugin, pass a **package directory containing `__init__.py`** (rather than a bare `.py` file) so remote Ray workers deserialize the classes cleanly.

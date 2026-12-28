@@ -6,7 +6,7 @@
 
 `PlanOptimizer` 在执行前对已实例化的算子列表进行改写（`List[OP] -> List[OP]`），使外部包无需维护 Data-Juicer Fork 即可接入自定义计划级优化，例如算子重排、自定义融合包装，以及调整单算子执行属性（如 `num_proc`、`num_cpus`、`batch_size`）。
 
-Data-Juicer 原有的内置计划优化（`op_fusion`、`adaptive_batch_size` 与 Ray `auto_op_parallelism`）已统一封装为内置的 `DefaultPlanOptimizer`（注册名为 `"default"`）；当未配置 `plan_optimizer` 时默认执行 `DefaultPlanOptimizer`，保持 100% 向后兼容。
+Data-Juicer 原有的内置计划改写（`op_fusion` 与 `adaptive_batch_size`）已统一封装为内置的 `DefaultPlanOptimizer`（注册名为 `"default"`）；当未配置 `plan_optimizer` 时默认执行 `DefaultPlanOptimizer`，保持 100% 向后兼容。在 Ray 模式下，自动并行度计算（`auto_op_parallelism` / `calculate_ray_np`）会在计划优化完成后针对**最终算子列表**统一执行一次：保留插件显式指定的 `op.num_proc`，并为其余未确定并行度的算子基于完整最终计划统一分配资源。
 
 ## 工作原理
 
@@ -78,4 +78,4 @@ plan_optimizer_config:
   batch_size: 128
 ```
 
-> **提示（Ray 模式）：** 若本地插件通过 `plan_optimizer_paths` 返回自定义复合 `OP` 类，请传入**包含 `__init__.py` 的包目录**（而非单个 `.py` 文件），以确保 Ray `runtime_env["py_modules"]` 将该模块完整分发至远端 Worker。
+> **提示（Ray 模式）：** 在 `ray` 与 `ray_partitioned` 执行器下，请在 Ray 启动前通过配置文件或命令行传入 `plan_optimizer_paths`，以便在首次初始化 Ray 时写入 `runtime_env["py_modules"]`。若本地插件返回自定义复合 `OP` 类，请传入**包含 `__init__.py` 的包目录**（而非单个 `.py` 文件），以确保远端 Ray Worker 正确反序列化。

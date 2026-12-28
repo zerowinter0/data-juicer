@@ -3,14 +3,16 @@
 import importlib.util
 import os
 import sys
+from collections.abc import Mapping
 from importlib.machinery import PathFinder
 from importlib.metadata import entry_points
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence, Union, cast
 
 from loguru import logger
 
 from data_juicer.core.optimizer.base import PlanOptimizationContext, PlanOptimizer
 from data_juicer.core.optimizer.default_optimizer import DefaultPlanOptimizer
+from data_juicer.ops.base_op import OP
 from data_juicer.utils.registry import Registry
 
 # Entry-point group name that external plan-optimizer plugin packages declare
@@ -19,6 +21,15 @@ PLAN_OPTIMIZER_ENTRY_POINT_GROUP = "data_juicer.plan_optimizers"
 
 PLAN_OPTIMIZERS = Registry("PlanOptimizers")
 PLAN_OPTIMIZERS.register_module("default", module_cls=DefaultPlanOptimizer)
+
+
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    """Safely fetch ``key`` from either a mapping or a Namespace/object."""
+    if cfg is None:
+        return default
+    if isinstance(cfg, Mapping):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
 
 
 def load_plan_optimizer_plugins(group: str = PLAN_OPTIMIZER_ENTRY_POINT_GROUP) -> List[str]:
@@ -42,7 +53,7 @@ def load_plan_optimizer_plugins(group: str = PLAN_OPTIMIZER_ENTRY_POINT_GROUP) -
     try:
         eps = entry_points(group=group)
     except TypeError:  # pragma: no cover - legacy importlib.metadata dict API
-        eps = entry_points().get(group, [])
+        eps = cast(Any, entry_points()).get(group, [])
 
     for ep in eps:
         try:
@@ -58,7 +69,9 @@ def load_plan_optimizer_plugins(group: str = PLAN_OPTIMIZER_ENTRY_POINT_GROUP) -
     return loaded
 
 
-def load_plan_optimizer_paths(paths: Optional[List[str]]) -> None:
+def load_plan_optimizer_paths(
+    paths: Optional[Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]]],
+) -> None:
     """Dynamically load local plan-optimizer modules or packages from file paths.
 
     Mirrors :func:`data_juicer.config.config.load_custom_operators`. Loading
@@ -67,9 +80,11 @@ def load_plan_optimizer_paths(paths: Optional[List[str]]) -> None:
     """
     if not paths:
         return
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
 
     for path in paths:
-        abs_path = os.path.abspath(path)
+        abs_path = os.path.abspath(os.fspath(path))
         if os.path.isfile(abs_path):
             module_name = os.path.splitext(os.path.basename(abs_path))[0]
             source_file = abs_path
@@ -94,7 +109,12 @@ def load_plan_optimizer_paths(paths: Optional[List[str]]) -> None:
         root_added = import_root not in sys.path
         search_path = [*sys.path, import_root] if root_added else sys.path
         spec = PathFinder.find_spec(module_name, search_path)
-        if spec is None or spec.origin is None or os.path.realpath(spec.origin) != os.path.realpath(source_file):
+        if (
+            spec is None
+            or spec.origin is None
+            or spec.loader is None
+            or os.path.realpath(spec.origin) != os.path.realpath(source_file)
+        ):
             origin = spec.origin if spec else None
             raise RuntimeError(f"Cannot import plan optimizer '{abs_path}' as '{module_name}': resolved to {origin!r}")
 
@@ -106,7 +126,7 @@ def load_plan_optimizer_paths(paths: Optional[List[str]]) -> None:
             spec.loader.exec_module(module)
         except Exception as e:
             sys.modules.pop(module_name, None)
-            if root_added:
+            if root_added and import_root in sys.path:
                 sys.path.remove(import_root)
             raise RuntimeError(f"Error loading '{abs_path}' as '{module_name}': {e}") from e
 
@@ -117,12 +137,16 @@ def resolve_plan_optimizer(cfg: Any) -> PlanOptimizer:
     Defaults to ``DefaultPlanOptimizer`` when ``cfg.plan_optimizer`` is unset
     or ``"default"``.
     """
-    paths = getattr(cfg, "plan_optimizer_paths", None) if cfg is not None else None
+    paths = _cfg_get(cfg, "plan_optimizer_paths", None)
     if paths:
         load_plan_optimizer_paths(paths)
 
-    name = (getattr(cfg, "plan_optimizer", None) if cfg is not None else None) or "default"
-    opt_config = (getattr(cfg, "plan_optimizer_config", None) if cfg is not None else None) or {}
+    name = _cfg_get(cfg, "plan_optimizer", None) or "default"
+    opt_config = _cfg_get(cfg, "plan_optimizer_config", None)
+    if opt_config is None:
+        opt_config = {}
+    elif hasattr(opt_config, "as_dict") and callable(opt_config.as_dict):
+        opt_config = opt_config.as_dict()
     if not isinstance(opt_config, dict):
         raise TypeError(f"plan_optimizer_config must be a dict, got {type(opt_config).__name__}")
 
@@ -134,7 +158,32 @@ def resolve_plan_optimizer(cfg: Any) -> PlanOptimizer:
             f"Ensure the plugin package is installed (entry point group '{PLAN_OPTIMIZER_ENTRY_POINT_GROUP}') "
             f"or listed in 'plan_optimizer_paths'."
         )
+    if not (isinstance(optimizer_cls, type) and issubclass(optimizer_cls, PlanOptimizer)):
+        raise TypeError(f"Registered plan_optimizer '{name}' ({optimizer_cls!r}) must be a subclass of PlanOptimizer.")
     return optimizer_cls(config=opt_config)
+
+
+def optimize_plan(
+    cfg: Any,
+    dataset: Optional[Any],
+    operators: List[OP],
+    context: PlanOptimizationContext,
+) -> List[OP]:
+    """Resolve the configured optimizer, execute it, and validate its return value."""
+    optimizer = resolve_plan_optimizer(cfg)
+    optimized = optimizer.optimize(dataset, operators, context)
+    if not isinstance(optimized, list):
+        raise TypeError(
+            f"PlanOptimizer '{type(optimizer).__name__}.optimize()' must return a list of OP, "
+            f"got {type(optimized).__name__}."
+        )
+    for idx, op in enumerate(optimized):
+        if not isinstance(op, OP):
+            raise TypeError(
+                f"PlanOptimizer '{type(optimizer).__name__}.optimize()' returned a non-OP item "
+                f"at index {idx}: {type(op).__name__}."
+            )
+    return optimized
 
 
 # Eagerly discover installed external plan-optimizer plugins at import time.
@@ -148,5 +197,6 @@ __all__ = [
     "PlanOptimizer",
     "load_plan_optimizer_paths",
     "load_plan_optimizer_plugins",
+    "optimize_plan",
     "resolve_plan_optimizer",
 ]

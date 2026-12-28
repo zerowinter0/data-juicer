@@ -9,8 +9,18 @@ from data_juicer.core.elasticjuicer.stage_identity import (
 from data_juicer.core.executor.ray_executor_partitioned import PartitionedRayExecutor
 
 
+from data_juicer.ops.base_op import OP
+
+
+class _StubOp(OP):
+    def __init__(self, args=(), **kwargs):
+        self._name = "same_mapper"
+        self._init_args = args
+        self._init_kwargs = kwargs
+
+
 def make_op(args=(), **kwargs):
-    return SimpleNamespace(_name="same_mapper", _init_args=args, _init_kwargs=kwargs)
+    return _StubOp(args=args, **kwargs)
 
 
 def test_repeated_ops_are_distinct_and_restarts_are_stable():
