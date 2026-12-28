@@ -675,7 +675,9 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         yaml_path = os.path.join(self.tmpdir.name, f"{name}.yaml")
         with open(yaml_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(cfg_dict, f, sort_keys=False)
-        return init_configs(["--config", yaml_path])
+        # Process-wide log sinks would outlive this test's temporary work directory.
+        with mock.patch("data_juicer.config.config.setup_logger"):
+            return init_configs(["--config", yaml_path])
 
     def _read_jsonl_texts(self, path):
         with open(path, encoding="utf-8") as f:
