@@ -4,6 +4,7 @@ import importlib.util
 import os
 import sys
 from collections.abc import Mapping
+from contextlib import contextmanager
 from importlib.machinery import PathFinder
 from importlib.metadata import entry_points
 from typing import Any, List, Optional, Sequence, Union, cast
@@ -32,6 +33,24 @@ def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
     return getattr(cfg, key, default)
 
 
+@contextmanager
+def _plugin_import(module_name: Optional[str] = None):
+    """Undo registrations and newly imported package modules on failure."""
+    registry = PLAN_OPTIMIZERS.modules
+    previous = registry.copy()
+    modules_before = set(sys.modules) if module_name else set()
+    try:
+        yield
+    except Exception:
+        registry.clear()
+        registry.update(previous)
+        if module_name:
+            for name in set(sys.modules) - modules_before:
+                if name == module_name or name.startswith(module_name + "."):
+                    sys.modules.pop(name, None)
+        raise
+
+
 def load_plan_optimizer_plugins(group: str = PLAN_OPTIMIZER_ENTRY_POINT_GROUP) -> List[str]:
     """Discover and load external plan-optimizer plugin packages via entry points.
 
@@ -51,15 +70,20 @@ def load_plan_optimizer_plugins(group: str = PLAN_OPTIMIZER_ENTRY_POINT_GROUP) -
     """
     loaded: List[str] = []
     try:
-        eps = entry_points(group=group)
-    except TypeError:  # pragma: no cover - legacy importlib.metadata dict API
-        eps = cast(Any, entry_points()).get(group, [])
+        try:
+            eps = entry_points(group=group)
+        except TypeError:  # legacy importlib.metadata dict API
+            eps = cast(Any, entry_points()).get(group, [])
+    except Exception as e:
+        logger.warning(f"Failed to discover plan optimizer plugins in group [{group}]: {e}.")
+        return []
 
     for ep in eps:
         try:
-            obj = ep.load()
-            if isinstance(obj, type) and issubclass(obj, PlanOptimizer) and ep.name not in PLAN_OPTIMIZERS.modules:
-                PLAN_OPTIMIZERS.register_module(ep.name, module_cls=obj)
+            with _plugin_import(getattr(ep, "module", None)):
+                obj = ep.load()
+                if isinstance(obj, type) and issubclass(obj, PlanOptimizer) and ep.name not in PLAN_OPTIMIZERS.modules:
+                    PLAN_OPTIMIZERS.register_module(ep.name, module_cls=obj)
             loaded.append(ep.name)
             logger.debug(f"Loaded plan optimizer plugin [{ep.name}] from entry point group [{group}].")
         except Exception as e:  # noqa: BLE001 - a bad plugin must not crash dj
@@ -121,11 +145,11 @@ def load_plan_optimizer_paths(
         if root_added:
             sys.path.append(import_root)
         try:
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            spec.loader.exec_module(module)
+            with _plugin_import(module_name):
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
         except Exception as e:
-            sys.modules.pop(module_name, None)
             if root_added and import_root in sys.path:
                 sys.path.remove(import_root)
             raise RuntimeError(f"Error loading '{abs_path}' as '{module_name}': {e}") from e

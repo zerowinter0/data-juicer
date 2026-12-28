@@ -5,13 +5,13 @@ import os
 import sys
 import tempfile
 import unittest
-
-import yaml
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import yaml
+
 from data_juicer.config import init_configs
-from data_juicer.utils.unittest_utils import TEST_TAG
 from data_juicer.core.optimizer import (
     PLAN_OPTIMIZER_ENTRY_POINT_GROUP,
     PLAN_OPTIMIZERS,
@@ -23,10 +23,12 @@ from data_juicer.core.optimizer import (
     optimize_plan,
     resolve_plan_optimizer,
 )
+from data_juicer.utils.unittest_utils import TEST_TAG
 
 
 def _make_ep(name, load_return=None, load_side_effect=None):
     ep = mock.MagicMock()
+    ep.module = "fake_pkg"
     ep.name = name
     ep.value = f"fake_pkg.{name}:Plugin"
     if load_side_effect is not None:
@@ -92,6 +94,42 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
         self.assertEqual(loaded, ["_test_good_opt"])
         bad.load.assert_called_once()
         good.load.assert_called_once()
+
+    def test_discovery_failure_keeps_default_available(self):
+        with mock.patch("data_juicer.core.optimizer.entry_points", side_effect=OSError("bad metadata")):
+            self.assertEqual(load_plan_optimizer_plugins(), [])
+        self.assertIsInstance(resolve_plan_optimizer({}), DefaultPlanOptimizer)
+
+    def test_failed_entry_point_rolls_back_registration(self):
+        def fail_after_registration():
+            PLAN_OPTIMIZERS.register_module("_test_partial", module_cls=_CustomReorderingOptimizer)
+            raise ImportError("missing dependency")
+
+        bad = _make_ep("_test_bad", load_side_effect=fail_after_registration)
+        with mock.patch("data_juicer.core.optimizer.entry_points", return_value=[bad]):
+            self.assertEqual(load_plan_optimizer_plugins(), [])
+        self.assertNotIn("_test_partial", PLAN_OPTIMIZERS.modules)
+
+    def test_failed_package_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(sys, "path", sys.path.copy()):
+            package = Path(root) / "_test_retry_package"
+            package.mkdir()
+            self.addCleanup(sys.modules.pop, package.name, None)
+            self.addCleanup(sys.modules.pop, package.name + ".plugin", None)
+            (package / "plugin.py").write_text(
+                "from data_juicer.core.optimizer import PLAN_OPTIMIZERS, PlanOptimizer\n"
+                "@PLAN_OPTIMIZERS.register_module('_test_retry')\n"
+                "class Retry(PlanOptimizer): pass\n"
+            )
+            init = package / "__init__.py"
+            init.write_text("from . import plugin\nraise ImportError('missing dependency')\n")
+            with self.assertRaisesRegex(RuntimeError, "missing dependency"):
+                load_plan_optimizer_paths(package)
+            self.assertNotIn("_test_retry", PLAN_OPTIMIZERS.modules)
+            self.assertNotIn(package.name + ".plugin", sys.modules)
+            init.write_text("from . import plugin\n")
+            load_plan_optimizer_paths(package)
+            self.assertIn("_test_retry", PLAN_OPTIMIZERS.modules)
 
     def test_legacy_entry_points_dict_api(self):
         ep = _make_ep("_test_legacy_opt", load_return=_CustomReorderingOptimizer)
@@ -164,8 +202,6 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             resolve_plan_optimizer(SimpleNamespace(plan_optimizer="default", plan_optimizer_config="bad"))
 
-
-
     def test_resolve_plan_optimizer_accepts_dict_and_namespace_config(self):
         PLAN_OPTIMIZERS.register_module("_test_dict_opt", module_cls=_CustomReorderingOptimizer)
 
@@ -237,8 +273,6 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
                 if tmpdir in sys.path:
                     sys.path.remove(tmpdir)
 
-
-
     def test_load_plan_optimizer_paths_empty_conflict_and_broken_module_cleanup(self):
         # Empty / None is a clean no-op
         load_plan_optimizer_paths(None)
@@ -266,9 +300,7 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
 
             try:
                 # resolve_plan_optimizer triggers load_plan_optimizer_paths automatically
-                opt = resolve_plan_optimizer(
-                    {"plan_optimizer": "_test_conflict_opt", "plan_optimizer_paths": [f1]}
-                )
+                opt = resolve_plan_optimizer({"plan_optimizer": "_test_conflict_opt", "plan_optimizer_paths": [f1]})
                 self.assertEqual(type(opt).__name__, "ConflictOpt")
 
                 # Loading a different file with the same module name must fail
@@ -288,7 +320,9 @@ class PlanOptimizerPluginDiscoveryTest(unittest.TestCase):
                         sys.path.remove(d)
 
     def test_optimize_plan_happy_path_returns_valid_ops(self):
-        from data_juicer.ops.mapper.whitespace_normalization_mapper import WhitespaceNormalizationMapper
+        from data_juicer.ops.mapper.whitespace_normalization_mapper import (
+            WhitespaceNormalizationMapper,
+        )
 
         op = WhitespaceNormalizationMapper()
         ctx = PlanOptimizationContext(cfg={"op_fusion": False}, executor_type="default")
@@ -409,7 +443,9 @@ class DefaultPlanOptimizerBehaviorTest(unittest.TestCase):
         """An OP subclass implementing __eq__ (making __hash__ = None) must work cleanly
         and keep its fingerprint untouched by DefaultPlanOptimizer.
         """
-        from data_juicer.ops.mapper.whitespace_normalization_mapper import WhitespaceNormalizationMapper
+        from data_juicer.ops.mapper.whitespace_normalization_mapper import (
+            WhitespaceNormalizationMapper,
+        )
 
         class _UnhashableMapper(WhitespaceNormalizationMapper):
             def __eq__(self, other):
@@ -424,8 +460,6 @@ class DefaultPlanOptimizerBehaviorTest(unittest.TestCase):
         out_ops = optimize_plan(cfg, SimpleNamespace(), [op], ctx)
         self.assertEqual(out_ops, [op])
         self.assertEqual(op._fingerprint_bytes(), fp_before)
-
-
 
     def test_default_optimizer_handles_empty_ops_and_dict_or_none_cfg(self):
         self.assertEqual(
@@ -522,7 +556,6 @@ class RayUtilsPyModulesTest(unittest.TestCase):
             RayExecutor(cfg=None)
 
         m_init_ray.assert_called_once_with(cfg=resolved_cfg, force=True)
-
 
 
 class _TestFusedPipelineOp:
@@ -704,7 +737,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
 
         self.assertEqual(self._read_jsonl_texts(fused_out), self._read_jsonl_texts(base_out))
 
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_ray_executor_custom_optimizer_via_paths_matches_baseline(self):
         try:
             import ray
@@ -812,7 +845,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
             if self.tmpdir.name in sys.path:
                 sys.path.remove(self.tmpdir.name)
 
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_ray_executor_passthrough_optimizer_and_followup_process(self):
         """Regression test for two review findings:
         1. A pass-through optimizer plugin leaving num_proc=-1 must still resolve
@@ -826,7 +859,9 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
             self.skipTest("ray is not installed")
 
         from data_juicer.core.executor.ray_executor import RayExecutor
-        from data_juicer.ops.mapper.punctuation_normalization_mapper import PunctuationNormalizationMapper
+        from data_juicer.ops.mapper.punctuation_normalization_mapper import (
+            PunctuationNormalizationMapper,
+        )
 
         class _PassThroughOptimizer(PlanOptimizer):
             def optimize(self, dataset, operators, context):
@@ -877,7 +912,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         finally:
             ray.shutdown()
 
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_ray_executor_partial_parallelism_tuning(self):
         """A custom optimizer may tune num_proc on a subset of operators while leaving others at -1."""
         try:
@@ -922,7 +957,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         finally:
             ray.shutdown()
 
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_partitioned_ray_executor_custom_optimizer_via_paths(self):
         """PartitionedRayExecutor must attach plan_optimizer_paths before Ray initializes
         so workers can deserialize package-defined composite operators.
@@ -932,7 +967,9 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         except ImportError:
             self.skipTest("ray is not installed")
 
-        from data_juicer.core.executor.ray_executor_partitioned import PartitionedRayExecutor
+        from data_juicer.core.executor.ray_executor_partitioned import (
+            PartitionedRayExecutor,
+        )
         from data_juicer.utils.constant import RAY_JOB_ENV_VAR
 
         plugin_pkg_name = "_test_part_ray_e2e_opt_pkg"
@@ -1034,8 +1071,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
             if self.tmpdir.name in sys.path:
                 sys.path.remove(self.tmpdir.name)
 
-
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_ray_executor_default_optimizer_with_op_fusion_no_double_calc(self):
         """DefaultPlanOptimizer with op_fusion=True on RayExecutor must match baseline
         and invoke calculate_ray_np only once (not redundantly inside RayDataset.process).
@@ -1090,7 +1126,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         finally:
             ray.shutdown()
 
-    @TEST_TAG('ray')
+    @TEST_TAG("ray")
     def test_e2e_partitioned_ray_executor_with_compute_flow_and_plan_optimizer_paths(self):
         """PartitionedRayExecutor with Compute Flow enabled must also ship plan_optimizer_paths
         to Ray workers on initial Ray startup.
@@ -1100,7 +1136,9 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         except ImportError:
             self.skipTest("ray is not installed")
 
-        from data_juicer.core.executor.ray_executor_partitioned import PartitionedRayExecutor
+        from data_juicer.core.executor.ray_executor_partitioned import (
+            PartitionedRayExecutor,
+        )
         from data_juicer.utils.constant import RAY_JOB_ENV_VAR
 
         plugin_pkg_name = "_test_part_cf_e2e_opt_pkg"

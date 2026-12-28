@@ -7,8 +7,6 @@ from data_juicer.core.elasticjuicer.stage_identity import (
     stamped_stage_identity,
 )
 from data_juicer.core.executor.ray_executor_partitioned import PartitionedRayExecutor
-
-
 from data_juicer.ops.base_op import OP
 
 
