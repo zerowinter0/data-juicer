@@ -683,6 +683,73 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             return sorted(json.loads(line)["text"] for line in f if line.strip())
 
+    def test_dag_uses_new_operator_order_on_repeated_runs(self):
+        from data_juicer.core.executor.dag_execution_mixin import DAGExecutionMixin
+
+        cfg = SimpleNamespace(work_dir=self.tmpdir.name, use_dag=True)
+        executor = DAGExecutionMixin()
+        executor.executor_type = "default"
+        ops = [_DummyOp("first"), _DummyOp("second")]
+        executor._initialize_dag_execution(cfg, ops=ops)
+        executor._initialize_dag_execution(cfg, ops=ops[::-1])
+        names = [node["operation_name"] for node in executor.pipeline_dag.nodes.values()]
+        self.assertEqual(names, ["second", "first"])
+
+    def test_custom_optimizer_rejected_before_checkpoint_restore(self):
+        from jsonargparse import Namespace
+
+        from data_juicer.core import DefaultExecutor
+        from data_juicer.core.executor.ray_executor_partitioned import (
+            PartitionedRayExecutor,
+        )
+
+        cfg = Namespace(plan_optimizer="_test_reorder", use_checkpoint=True, work_dir=self.tmpdir.name)
+        with self.assertRaisesRegex(ValueError, "use_checkpoint"):
+            DefaultExecutor(cfg)
+        cfg.checkpoint = {"enabled": True, "strategy": "every_op"}
+        with mock.patch("data_juicer.utils.ray_utils.initialize_ray") as initialize:
+            with self.assertRaisesRegex(ValueError, "checkpoint.enabled"):
+                PartitionedRayExecutor(cfg)
+            initialize.assert_not_called()
+
+    def test_preflight_rejects_missing_column_in_optimized_plan(self):
+        from data_juicer.core import DefaultExecutor
+        from data_juicer.core.preflight import PipelineRuntimeError
+        from data_juicer.ops.mapper.punctuation_normalization_mapper import (
+            PunctuationNormalizationMapper,
+        )
+
+        class AppendMapper(PlanOptimizer):
+            def optimize(self, dataset, operators, context):
+                return [*operators, PunctuationNormalizationMapper(text_key="missing_column")]
+
+        PLAN_OPTIMIZERS.register_module("_test_append", module_cls=AppendMapper)
+        cfg = self._init_cfg_from_dict(
+            "preflight",
+            self._base_cfg_dict(
+                os.path.join(self.tmpdir.name, "result.jsonl"),
+                os.path.join(self.tmpdir.name, "preflight_work"),
+                extra={"plan_optimizer": "_test_append", "strict_preflight": True},
+            ),
+        )
+        with self.assertRaisesRegex(PipelineRuntimeError, "missing_column"):
+            DefaultExecutor(cfg).run()
+
+    def test_unresolved_ray_parallelism_rejected_only_when_disabled(self):
+        from data_juicer.ops.mapper.punctuation_normalization_mapper import (
+            PunctuationNormalizationMapper,
+        )
+
+        PLAN_OPTIMIZERS.register_module("_test_reverse", module_cls=_CustomReorderingOptimizer)
+        cfg = {"plan_optimizer": "_test_reverse", "auto_op_parallelism": False}
+        for executor_type in ("ray", "ray_partitioned"):
+            context = PlanOptimizationContext(cfg=cfg, executor_type=executor_type)
+            op = PunctuationNormalizationMapper()
+            with self.assertRaisesRegex(ValueError, "num_proc=-1"):
+                optimize_plan(cfg, None, [op], context)
+            op.num_proc = 2
+            self.assertEqual(optimize_plan(cfg, None, [op], context), [op])
+
     def test_e2e_default_executor_custom_optimizer_matches_baseline(self):
         from data_juicer.core import DefaultExecutor
 
@@ -709,7 +776,11 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
                 },
             ),
         )
-        DefaultExecutor(opt_cfg).run()
+        opt_cfg.use_dag = True
+        executor = DefaultExecutor(opt_cfg)
+        executor.run()
+        self.assertEqual(len(executor.pipeline_dag.nodes), 1)
+        self.assertIs(executor._dag_ops[0], _E2EReorderAndFuseOptimizer.last_ops[0])
         opt_texts = self._read_jsonl_texts(opt_out)
 
         self.assertEqual(_E2EReorderAndFuseOptimizer.invocations, 1)
@@ -811,7 +882,11 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
                     extra={"ray_address": "local", "auto_op_parallelism": True},
                 ),
             )
-            base_ds = RayExecutor(base_cfg).run(skip_export=True)
+            baseline = RayExecutor(base_cfg)
+            with mock.patch.object(baseline, "log_job_start", wraps=baseline.log_job_start) as job_start:
+                base_ds = baseline.run(skip_export=True)
+            self.assertEqual(job_start.call_args.args[0]["operator_count"], 3)
+            self.assertEqual(job_start.call_args.kwargs["total_partitions"], 1)
             base_texts = sorted(r["text"] for r in base_ds.data.take_all())
             self.assertGreater(len(base_texts), 0)
             ray.shutdown()
@@ -833,7 +908,9 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
                     },
                 ),
             )
-            opt_ds = RayExecutor(opt_cfg).run(skip_export=True)
+            executor = RayExecutor(opt_cfg)
+            opt_ds = executor.run(skip_export=True)
+            self.assertEqual(len(executor.pipeline_dag.nodes), 1)
             opt_texts = sorted(r["text"] for r in opt_ds.data.take_all())
 
             mod = sys.modules[plugin_pkg_name]
@@ -1057,6 +1134,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
                         "ray_address": "local",
                         "auto_op_parallelism": True,
                         "partition": {"mode": "manual", "num_of_partitions": 2},
+                        "checkpoint": {"enabled": False},
                         "plan_optimizer": "_test_part_ray_e2e_opt",
                         "plan_optimizer_paths": [plugin_pkg_dir],
                     },
@@ -1175,6 +1253,7 @@ class PlanOptimizerEndToEndCorrectnessTest(unittest.TestCase):
                         "auto_op_parallelism": True,
                         "partition": {"mode": "manual", "num_of_partitions": 2},
                         "compute_flow": {"enabled": True},
+                        "checkpoint": {"strategy": "disabled"},
                         "plan_optimizer": "_test_part_cf_e2e_opt",
                         "plan_optimizer_paths": [plugin_pkg_dir],
                     },

@@ -187,6 +187,20 @@ def resolve_plan_optimizer(cfg: Any) -> PlanOptimizer:
     return optimizer_cls(config=opt_config)
 
 
+def uses_custom_plan_optimizer(cfg: Any) -> bool:
+    return _cfg_get(cfg, "plan_optimizer") not in (None, "", "default")
+
+
+def check_plan_checkpoint_compatibility(cfg: Any, enabled: bool) -> None:
+    """Check before a checkpoint can truncate the recipe or restore a partition."""
+    if enabled and uses_custom_plan_optimizer(cfg):
+        raise ValueError(
+            "Custom plan optimizers are incompatible with checkpointing because the optimized "
+            "operator order may change on resume. Disable use_checkpoint (default executor) "
+            "or checkpoint.enabled (partitioned Ray), or select the default optimizer."
+        )
+
+
 def optimize_plan(
     cfg: Any,
     dataset: Optional[Any],
@@ -201,11 +215,22 @@ def optimize_plan(
             f"PlanOptimizer '{type(optimizer).__name__}.optimize()' must return a list of OP, "
             f"got {type(optimized).__name__}."
         )
+    validate_parallelism = (
+        context.executor_type in ("ray", "ray_partitioned")
+        and uses_custom_plan_optimizer(cfg)
+        and not _cfg_get(cfg, "auto_op_parallelism", True)
+    )
     for idx, op in enumerate(optimized):
         if not isinstance(op, OP):
             raise TypeError(
                 f"PlanOptimizer '{type(optimizer).__name__}.optimize()' returned a non-OP item "
                 f"at index {idx}: {type(op).__name__}."
+            )
+        if validate_parallelism and op.num_proc == -1:
+            raise ValueError(
+                f"PlanOptimizer '{type(optimizer).__name__}' left num_proc=-1 on "
+                f"{type(op).__name__} at index {idx} with auto_op_parallelism=False. "
+                "Set an explicit positive num_proc or enable automatic parallelism."
             )
     return optimized
 

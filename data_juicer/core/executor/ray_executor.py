@@ -17,7 +17,11 @@ from data_juicer.core.elasticjuicer.compute_flow import compute_flow_config
 from data_juicer.core.executor import ExecutorBase
 from data_juicer.core.executor.dag_execution_mixin import DAGExecutionMixin
 from data_juicer.core.executor.event_logging_mixin import EventLoggingMixin
-from data_juicer.core.optimizer import PlanOptimizationContext, optimize_plan
+from data_juicer.core.optimizer import (
+    PlanOptimizationContext,
+    optimize_plan,
+    uses_custom_plan_optimizer,
+)
 from data_juicer.core.ray_exporter import RayExporter
 from data_juicer.ops import Filter, Mapper, OPEnvManager, load_ops
 from data_juicer.utils.lazy_loader import LazyLoader
@@ -213,8 +217,10 @@ class RayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin):
         logger.info("Preparing process operators...")
         ops = load_ops(self.cfg.process, self.op_env_manager)
 
+        strict_preflight = getattr(self.cfg, "strict_preflight", True)
+        dataset_schema = None
         # Preflight stage 2: validate ops against dataset schema and environment
-        if getattr(self.cfg, "strict_preflight", True):
+        if strict_preflight:
             from data_juicer.core.preflight import post_instantiation_check
 
             try:
@@ -223,6 +229,15 @@ class RayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin):
                 dataset_schema = None
             if dataset_schema:
                 post_instantiation_check(ops, dataset_schema, self.cfg)
+
+        opt_context = PlanOptimizationContext(
+            cfg=self.cfg,
+            executor_type=getattr(self, "executor_type", "ray"),
+            tracer=self.tracer,
+        )
+        ops = optimize_plan(self.cfg, dataset, ops, opt_context)
+        if strict_preflight and uses_custom_plan_optimizer(self.cfg):
+            post_instantiation_check(ops, dataset_schema, self.cfg)
 
         if not ops:
             logger.warning(
@@ -244,18 +259,12 @@ class RayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin):
             **dataset_info,
             "work_dir": self.work_dir,
             "executor_type": self.executor_type,
+            "operator_count": len(ops),
             "dag_node_count": len(self.pipeline_dag.nodes) if self.pipeline_dag else 0,
             "dag_edge_count": len(self.pipeline_dag.edges) if self.pipeline_dag else 0,
             "parallel_groups_count": len(self.pipeline_dag.parallel_groups) if self.pipeline_dag else 0,
         }
-        self.log_job_start(job_config, len(ops))
-
-        opt_context = PlanOptimizationContext(
-            cfg=self.cfg,
-            executor_type=getattr(self, "executor_type", "ray"),
-            tracer=self.tracer,
-        )
-        ops = optimize_plan(self.cfg, dataset, ops, opt_context)
+        self.log_job_start(job_config, total_partitions=1)
 
         if session is not None or getattr(self.cfg, "elastic_juicer_adaptive_batching", False):
             from data_juicer.core.elasticjuicer.stage_identity import (

@@ -49,7 +49,11 @@ from data_juicer.core.executor.ray_gpu_resources import (
     make_gpu_probe,
     validate_ray_fallback,
 )
-from data_juicer.core.optimizer import PlanOptimizationContext, optimize_plan
+from data_juicer.core.optimizer import (
+    PlanOptimizationContext,
+    check_plan_checkpoint_compatibility,
+    optimize_plan,
+)
 from data_juicer.core.ray_exporter import RayExporter
 from data_juicer.ops import Filter, Mapper, load_ops
 from data_juicer.utils.ckpt_utils import CheckpointStrategy, RayCheckpointManager
@@ -272,30 +276,6 @@ class PartitionedRayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin)
         self.work_dir = self._resolve_local_path(self.cfg.work_dir)
         self.job_id = self.cfg.get("job_id", None)
 
-        # Ensure Ray is initialized with configured py_modules (including
-        # custom_operator_paths and plan_optimizer_paths) before accessing
-        # runtime context, which would otherwise trigger a bare ray.init().
-        from data_juicer.utils.ray_utils import initialize_ray
-
-        initialize_ray(cfg=self.cfg)
-
-        # Initialize temporary directory for Ray operations
-        self.tmp_dir = os.path.join(self.work_dir, ".tmp", ray.get_runtime_context().get_job_id())
-
-        # Initialize EventLoggingMixin for job management and event logging
-        EventLoggingMixin.__init__(self, cfg)
-
-        # Initialize DAGExecutionMixin for AST/DAG functionality
-        DAGExecutionMixin.__init__(self)
-
-        # Override strategy methods for partitioned execution
-        self._override_strategy_methods()
-
-        self.datasetbuilder = DatasetBuilder(self.cfg, executor_type="ray")
-
-        # Partition configuration
-        self._configure_partitioning()
-
         # Checkpoint configuration and manager initialization
         checkpoint_cfg = getattr(self.cfg, "checkpoint", None)
         checkpoint_dir = self._resolve_local_path(
@@ -320,6 +300,34 @@ class PartitionedRayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin)
             checkpoint_strategy = CheckpointStrategy.DISABLED
             checkpoint_n_ops = 1
             checkpoint_op_names = []
+
+        check_plan_checkpoint_compatibility(
+            self.cfg, checkpoint_enabled and checkpoint_strategy != CheckpointStrategy.DISABLED
+        )
+
+        # Ensure Ray is initialized with configured py_modules (including
+        # custom_operator_paths and plan_optimizer_paths) before accessing
+        # runtime context, which would otherwise trigger a bare ray.init().
+        from data_juicer.utils.ray_utils import initialize_ray
+
+        initialize_ray(cfg=self.cfg)
+
+        # Initialize temporary directory for Ray operations
+        self.tmp_dir = os.path.join(self.work_dir, ".tmp", ray.get_runtime_context().get_job_id())
+
+        # Initialize EventLoggingMixin for job management and event logging
+        EventLoggingMixin.__init__(self, cfg)
+
+        # Initialize DAGExecutionMixin for AST/DAG functionality
+        DAGExecutionMixin.__init__(self)
+
+        # Override strategy methods for partitioned execution
+        self._override_strategy_methods()
+
+        self.datasetbuilder = DatasetBuilder(self.cfg, executor_type="ray")
+
+        # Partition configuration
+        self._configure_partitioning()
 
         # Initialize Ray checkpoint manager
         self.ckpt_manager = RayCheckpointManager(
@@ -1092,6 +1100,7 @@ class PartitionedRayExecutor(ExecutorBase, DAGExecutionMixin, EventLoggingMixin)
             "work_dir": self.work_dir,
             "executor_type": self.executor_type,
             "partition": {"size": self.partition_size_cfg},
+            "operator_count": len(ops),
             "dag_node_count": len(self.pipeline_dag.nodes) if self.pipeline_dag else 0,
             "dag_edge_count": len(self.pipeline_dag.edges) if self.pipeline_dag else 0,
             "parallel_groups_count": len(self.pipeline_dag.parallel_groups) if self.pipeline_dag else 0,

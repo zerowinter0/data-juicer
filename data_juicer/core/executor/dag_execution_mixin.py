@@ -73,7 +73,8 @@ class DAGExecutionMixin:
         distributed/partitioned executors where execution planning and monitoring
         provide significant value.
         """
-        if self.dag_initialized:
+        # A fresh physical plan can change between runs on the same executor.
+        if self.dag_initialized and ops is None:
             return
 
         # Check if DAG execution is enabled (default: True for distributed executors, False for standalone)

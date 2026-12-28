@@ -6,7 +6,15 @@
 
 `PlanOptimizer` 在执行前对已实例化的算子列表进行改写（`List[OP] -> List[OP]`），使外部包无需维护 Data-Juicer Fork 即可接入自定义计划级优化，例如算子重排、自定义融合包装，以及调整单算子执行属性（如 `num_proc`、`num_cpus`、`batch_size`）。
 
-Data-Juicer 原有的内置计划改写（`op_fusion` 与 `adaptive_batch_size`）已统一封装为内置的 `DefaultPlanOptimizer`（注册名为 `"default"`）；当未配置 `plan_optimizer` 时默认执行 `DefaultPlanOptimizer`，保持 100% 向后兼容。在 Ray 模式下，自动并行度计算（`auto_op_parallelism` / `calculate_ray_np`）会在计划优化完成后针对**最终算子列表**统一执行一次：保留插件显式指定的 `op.num_proc`，并为其余未确定并行度的算子基于完整最终计划统一分配资源。
+Data-Juicer 原有的内置计划改写（`op_fusion` 与 `adaptive_batch_size`）已统一封装为内置的 `DefaultPlanOptimizer`（注册名为 `"default"`）；当未配置 `plan_optimizer` 时默认执行 `DefaultPlanOptimizer`。在 Ray 模式下，自动并行度计算（`auto_op_parallelism` / `calculate_ray_np`）会在计划优化完成后针对**最终算子列表**统一执行一次：保留插件显式指定的 `op.num_proc`，并为其余未确定并行度的算子基于完整最终计划统一分配资源。
+
+## 自定义优化器的执行约束
+
+检查点按原始配置或算子位置记录进度。自定义优化器可能在重试时重排或合并算子，导致恢复时跳过尚未执行的步骤。因此，使用自定义优化器时，默认执行器需设置 `use_checkpoint: false`，分区 Ray 执行器需显式设置 `checkpoint: {enabled: false}` 或 `checkpoint: {strategy: disabled}`。分区 Ray 默认开启检查点。需要从检查点恢复时，请使用内置的 `default` 优化器。
+
+当 Ray 设置 `auto_op_parallelism: false` 时，请为插件创建的算子指定正整数 `num_proc`，或按算子类型设置有效的并行度。未解析的 `-1` 会在执行前报错。
+
+启用 `strict_preflight` 时，执行器会检查最终计划中的顶层算子。封装多个算子的插件需自行检查内部依赖。启用 DAG 监控时，节点顺序与优化后的计划一致。
 
 ## 工作原理
 

@@ -19,7 +19,12 @@ from data_juicer.core.executor.dag_execution_mixin import DAGExecutionMixin
 from data_juicer.core.executor.event_logging_mixin import EventType
 from data_juicer.core.executor.local_observation import LocalObservationMixin
 from data_juicer.core.exporter import Exporter
-from data_juicer.core.optimizer import PlanOptimizationContext, optimize_plan
+from data_juicer.core.optimizer import (
+    PlanOptimizationContext,
+    check_plan_checkpoint_compatibility,
+    optimize_plan,
+    uses_custom_plan_optimizer,
+)
 from data_juicer.core.tracer import Tracer
 from data_juicer.ops import load_ops
 from data_juicer.ops.selector import (
@@ -46,6 +51,7 @@ class DefaultExecutor(ExecutorBase, DAGExecutionMixin, LocalObservationMixin):
         :param cfg: optional jsonargparse Namespace.
         """
         super().__init__(cfg)
+        check_plan_checkpoint_compatibility(self.cfg, self.cfg.use_checkpoint)
         # If work_dir contains job_id, all outputs go under it
         self.work_dir = self.cfg.work_dir
 
@@ -189,15 +195,28 @@ class DefaultExecutor(ExecutorBase, DAGExecutionMixin, LocalObservationMixin):
         logger.info("Preparing process operators...")
         ops = load_ops(self.cfg.process)
 
+        strict_preflight = getattr(self.cfg, "strict_preflight", True)
+        dataset_schema = None
         # Preflight stage 2: validate ops against dataset schema and environment
-        if getattr(self.cfg, "strict_preflight", True):
+        if strict_preflight:
             from data_juicer.core.preflight import post_instantiation_check
 
             if isinstance(dataset, NestedDataset) and hasattr(dataset, "features") and dataset.features:
                 from data_juicer.core.data.schema import Schema
 
-                schema = Schema.from_hf_features(dataset.features)
-                post_instantiation_check(ops, schema, self.cfg)
+                dataset_schema = Schema.from_hf_features(dataset.features)
+                post_instantiation_check(ops, dataset_schema, self.cfg)
+
+        # Plan optimization (defaults to built-in op_fusion + adaptive_batch_size)
+        opt_context = PlanOptimizationContext(
+            cfg=self.cfg,
+            executor_type=getattr(self, "executor_type", "default"),
+            tracer=self.tracer if self.cfg.open_tracer else None,
+            adapter=self.adapter,
+        )
+        ops = optimize_plan(self.cfg, dataset, ops, opt_context)
+        if strict_preflight and uses_custom_plan_optimizer(self.cfg):
+            post_instantiation_check(ops, dataset_schema, self.cfg)
 
         if not ops:
             logger.warning(
@@ -219,20 +238,12 @@ class DefaultExecutor(ExecutorBase, DAGExecutionMixin, LocalObservationMixin):
             **dataset_info,
             "work_dir": self.work_dir,
             "executor_type": self.executor_type,
+            "operator_count": len(ops),
             "dag_node_count": len(self.pipeline_dag.nodes) if self.pipeline_dag else 0,
             "dag_edge_count": len(self.pipeline_dag.edges) if self.pipeline_dag else 0,
             "parallel_groups_count": len(self.pipeline_dag.parallel_groups) if self.pipeline_dag else 0,
         }
         self.log_job_start(job_config, total_partitions=1)
-
-        # Plan optimization (defaults to built-in op_fusion + adaptive_batch_size)
-        opt_context = PlanOptimizationContext(
-            cfg=self.cfg,
-            executor_type=getattr(self, "executor_type", "default"),
-            tracer=self.tracer if self.cfg.open_tracer else None,
-            adapter=self.adapter,
-        )
-        ops = optimize_plan(self.cfg, dataset, ops, opt_context)
 
         # 3. data process with DAG monitoring
         # - If tracer is open, trace each op after it's processed
